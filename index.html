@@ -1,0 +1,1256 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous&quot; referrerpolicy=&quot;no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>POR CUÁNTA GUITA</title>
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Nunito:wght@400;600;800;900&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0a0a0f;
+    --card: #13131c;
+    --accent1: #ff3c5f;   /* castigos físicos */
+    --accent2: #7b5cfa;   /* ético-morales */
+    --accent3: #ff6eb4;   /* desafíos sexuales */
+    --accent4: #ffcc00;   /* prohibiciones */
+    --accent5: #00e5a0;   /* ridículas en vía pública */
+    --text: #f5f5f5;
+    --muted: #666;
+    --card2: #1c1c28;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Nunito', sans-serif;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .screen { display: none; flex-direction: column; min-height: 100vh; position: relative; z-index: 1; }
+  .screen.active { display: flex; }
+
+  /* ══ BLOBS ══ */
+  .blob {
+    position: fixed; border-radius: 50%; filter: blur(100px);
+    pointer-events: none; z-index: 0; opacity: .10;
+    animation: float 10s ease-in-out infinite;
+  }
+  .blob-1 { width: 320px; height: 320px; background: #ff3c5f; top: -120px; right: -100px; }
+  .blob-2 { width: 280px; height: 280px; background: #7b5cfa; bottom: -100px; left: -100px; animation-delay: -5s; }
+  @keyframes float {
+    0%,100% { transform: translate(0,0); }
+    50% { transform: translate(15px, 20px); }
+  }
+
+  /* ══════════════════════════
+     HOME
+  ══════════════════════════ */
+  #home {
+    align-items: center;
+    justify-content: center;
+    padding: 40px 24px 36px;
+    gap: 28px;
+    background:
+      radial-gradient(ellipse at 70% 5%, #ff3c5f1a 0%, transparent 55%),
+      radial-gradient(ellipse at 15% 95%, #7b5cfa1a 0%, transparent 55%);
+  }
+
+  .logo-block {
+    text-align: center;
+    animation: popIn .65s cubic-bezier(.34,1.56,.64,1) both;
+  }
+
+  .logo-eyebrow {
+    font-size: 10px;
+    letter-spacing: 5px;
+    color: var(--muted);
+    text-transform: uppercase;
+    margin-bottom: 10px;
+  }
+
+  .logo-title {
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: clamp(50px, 17vw, 78px);
+    line-height: .88;
+    color: var(--text);
+    display: block;
+  }
+
+  .logo-title .por { color: var(--muted); font-size: .7em; }
+  .logo-title .cuanta { color: var(--text); }
+  .logo-title .guita {
+    color: var(--accent4);
+    -webkit-text-stroke: 2px var(--accent4);
+    text-shadow: 0 0 40px #ffcc0066;
+  }
+
+  .logo-tagline {
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--muted);
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    margin-top: 14px;
+  }
+
+  /* money rain */
+  .money-strip {
+    font-size: 22px;
+    letter-spacing: 8px;
+    opacity: .2;
+    font-size: 18px;
+    animation: slideRight 6s linear infinite;
+    white-space: nowrap;
+    overflow: hidden;
+    width: 100%;
+  }
+  @keyframes slideRight {
+    from { transform: translateX(-50%); }
+    to { transform: translateX(0%); }
+  }
+
+  .player-setup {
+    width: 100%;
+    background: var(--card2);
+    border-radius: 22px;
+    padding: 22px 20px;
+    border: 1px solid #ffffff08;
+    animation: slideUp .5s .2s both;
+  }
+
+  .player-setup h3 {
+    font-size: 11px;
+    color: var(--muted);
+    letter-spacing: 3px;
+    text-transform: uppercase;
+    margin-bottom: 16px;
+    font-weight: 700;
+  }
+
+  .players-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+
+  .player-count {
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 56px;
+    color: var(--accent4);
+    line-height: 1;
+    text-shadow: 0 0 30px #ffcc0055;
+  }
+
+  .count-btns { display: flex; flex-direction: column; gap: 8px; }
+
+  .count-btn {
+    width: 38px; height: 38px;
+    background: #252530;
+    border: 1px solid #ffffff12;
+    border-radius: 12px;
+    color: var(--text);
+    font-size: 22px;
+    cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    transition: background .15s, transform .1s;
+    font-family: 'Nunito', sans-serif; font-weight: 900;
+  }
+  .count-btn:active { transform: scale(.9); background: #303040; }
+
+  .player-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  .player-tag {
+    padding: 7px 14px;
+    background: #1e1e2a;
+    border-radius: 100px;
+    font-size: 12px;
+    font-weight: 800;
+    border: 2px solid transparent;
+    transition: all .15s;
+  }
+
+  .btn-play {
+    width: 100%;
+    padding: 20px;
+    background: var(--accent4);
+    border: none;
+    border-radius: 18px;
+    color: #0a0a0f;
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 26px;
+    letter-spacing: 3px;
+    cursor: pointer;
+    transition: transform .15s, box-shadow .15s;
+    box-shadow: 0 10px 40px #ffcc0040;
+    animation: slideUp .5s .35s both;
+    font-weight: 400;
+  }
+  .btn-play:active { transform: scale(.97); }
+
+  /* ══════════════════════════
+     CATEGORIES
+  ══════════════════════════ */
+  #categories {
+    padding: 32px 20px 36px;
+    gap: 18px;
+    background: radial-gradient(ellipse at 50% 0%, #7b5cfa12 0%, transparent 60%);
+  }
+
+  .screen-header { display: flex; align-items: center; gap: 14px; }
+
+  .btn-back {
+    width: 42px; height: 42px;
+    background: var(--card2);
+    border: 1px solid #ffffff10;
+    border-radius: 13px;
+    color: var(--text);
+    font-size: 18px;
+    cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+    transition: background .15s;
+  }
+  .btn-back:active { background: #252530; }
+
+  .screen-title {
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 30px;
+    letter-spacing: 1px;
+    line-height: 1;
+  }
+  .screen-subtitle { font-size: 12px; color: var(--muted); font-weight: 600; margin-top: 2px; }
+
+  .cat-cards { display: flex; flex-direction: column; gap: 12px; flex: 1; }
+
+  .cat-card {
+    padding: 20px 18px;
+    border-radius: 20px;
+    cursor: pointer;
+    position: relative;
+    overflow: hidden;
+    transition: transform .15s;
+    border: 1.5px solid transparent;
+    animation: slideUp .4s both;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .cat-card:nth-child(1) { animation-delay:.05s; }
+  .cat-card:nth-child(2) { animation-delay:.1s; }
+  .cat-card:nth-child(3) { animation-delay:.15s; }
+  .cat-card:nth-child(4) { animation-delay:.2s; }
+  .cat-card:nth-child(5) { animation-delay:.25s; }
+  .cat-card:active { transform: scale(.98); }
+
+  .cat-card[data-cat="0"] { background: #ff3c5f14; border-color: #ff3c5f35; }
+  .cat-card[data-cat="1"] { background: #7b5cfa14; border-color: #7b5cfa35; }
+  .cat-card[data-cat="2"] { background: #ff6eb414; border-color: #ff6eb435; }
+  .cat-card[data-cat="3"] { background: #ffcc0014; border-color: #ffcc0035; }
+  .cat-card[data-cat="4"] { background: #00e5a014; border-color: #00e5a035; }
+
+  .cat-icon-wrap {
+    width: 54px; height: 54px;
+    border-radius: 16px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 26px;
+    flex-shrink: 0;
+  }
+  .cat-card[data-cat="0"] .cat-icon-wrap { background: #ff3c5f22; }
+  .cat-card[data-cat="1"] .cat-icon-wrap { background: #7b5cfa22; }
+  .cat-card[data-cat="2"] .cat-icon-wrap { background: #ff6eb422; }
+  .cat-card[data-cat="3"] .cat-icon-wrap { background: #ffcc0022; }
+  .cat-card[data-cat="4"] .cat-icon-wrap { background: #00e5a022; }
+
+  .cat-info { flex: 1; }
+  .cat-card-name {
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 20px;
+    letter-spacing: .5px;
+    line-height: 1;
+    margin-bottom: 3px;
+  }
+  .cat-card[data-cat="0"] .cat-card-name { color: var(--accent1); }
+  .cat-card[data-cat="1"] .cat-card-name { color: var(--accent2); }
+  .cat-card[data-cat="2"] .cat-card-name { color: var(--accent3); }
+  .cat-card[data-cat="3"] .cat-card-name { color: var(--accent4); }
+  .cat-card[data-cat="4"] .cat-card-name { color: var(--accent5); }
+
+  .cat-card-desc { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .cat-arrow { font-size: 20px; opacity: .4; flex-shrink: 0; }
+
+  /* ══════════════════════════
+     QUESTION SCREEN
+  ══════════════════════════ */
+  #question-screen {
+    padding: 22px 20px 30px;
+    gap: 16px;
+  }
+
+  .q-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .btn-back-sm {
+    width: 36px; height: 36px;
+    background: var(--card2);
+    border: 1px solid #ffffff10;
+    border-radius: 10px;
+    color: var(--muted);
+    font-size: 16px;
+    cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+    transition: background .15s;
+  }
+
+  .q-cat-badge {
+    padding: 7px 16px;
+    border-radius: 100px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: .5px;
+    flex: 1;
+    text-align: center;
+  }
+
+  .q-counter {
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 15px;
+    color: var(--muted);
+    letter-spacing: 2px;
+    white-space: nowrap;
+  }
+
+  .q-progress-bar {
+    width: 100%;
+    height: 3px;
+    background: #1e1e28;
+    border-radius: 100px;
+    overflow: hidden;
+  }
+  .q-progress-fill {
+    height: 100%;
+    border-radius: 100px;
+    transition: width .5s cubic-bezier(.4,0,.2,1);
+  }
+
+  .question-card {
+    background: var(--card2);
+    border-radius: 24px;
+    padding: 26px 22px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    position: relative;
+    overflow: hidden;
+    border: 1px solid #ffffff08;
+    animation: cardIn .4s cubic-bezier(.34,1.3,.64,1) both;
+  }
+
+  .question-card::after {
+    content: '$';
+    position: absolute;
+    right: -8px;
+    bottom: -20px;
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 140px;
+    opacity: .04;
+    color: var(--text);
+    pointer-events: none;
+    line-height: 1;
+  }
+
+  .q-text {
+    font-size: clamp(19px, 5.5vw, 25px);
+    font-weight: 900;
+    line-height: 1.35;
+    color: var(--text);
+    position: relative;
+    z-index: 1;
+  }
+
+  .q-prompt {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--muted);
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    border-top: 1px solid #ffffff08;
+    padding-top: 16px;
+    margin-bottom: 4px;
+  }
+
+  .answers-list { display: flex; flex-direction: column; gap: 10px; }
+
+  .answer-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    animation: slideUp .3s both;
+  }
+
+  .answer-avatar {
+    width: 34px; height: 34px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px;
+    font-weight: 900;
+    flex-shrink: 0;
+  }
+
+  .answer-bubble {
+    flex: 1;
+    background: #0d0d16;
+    border-radius: 14px;
+    border-top-left-radius: 4px;
+    padding: 10px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    outline: none;
+    border: 1.5px solid #ffffff08;
+    caret-color: var(--accent4);
+    transition: border-color .2s;
+    font-family: 'Nunito', sans-serif;
+    resize: none;
+    width: 100%;
+    min-height: 42px;
+  }
+  .answer-bubble:focus { border-color: #ffffff20; }
+  .answer-bubble::placeholder { color: #444; }
+
+  .btn-next {
+    width: 100%;
+    padding: 18px;
+    border: none;
+    border-radius: 16px;
+    color: #0a0a0f;
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 22px;
+    letter-spacing: 2px;
+    cursor: pointer;
+    transition: transform .15s, box-shadow .2s;
+    font-weight: 400;
+  }
+  .btn-next:active { transform: scale(.97); }
+
+  .btn-skip {
+    width: 100%;
+    padding: 13px;
+    background: transparent;
+    border: 1.5px solid #2a2a38;
+    border-radius: 14px;
+    color: var(--muted);
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 16px;
+    letter-spacing: 2px;
+    cursor: pointer;
+    transition: border-color .15s, color .15s;
+  }
+  .btn-skip:active { border-color: #444; color: var(--text); }
+
+  .swipe-hint {
+    text-align: center;
+    font-size: 11px;
+    color: #333;
+    font-weight: 700;
+    letter-spacing: 1px;
+  }
+
+  /* ══ ANIMATIONS ══ */
+  @keyframes popIn {
+    from { opacity: 0; transform: scale(.75); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  @keyframes slideUp {
+    from { opacity: 0; transform: translateY(22px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes cardIn {
+    from { opacity: 0; transform: translateY(36px) scale(.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+</style>
+</head>
+<body id="artifacts-component-root-html">
+
+<div class="blob blob-1"></div>
+<div class="blob blob-2"></div>
+
+<!-- ══ HOME ══ -->
+<div class="screen active" id="home">
+  <div class="logo-block">
+    <p class="logo-eyebrow">El juego que te hace plantear todo</p>
+    <div class="logo-title">
+      <span class="por">POR</span><br>
+      <span class="cuanta">CUÁNTA</span><br>
+      <span class="guita">GUITA</span>
+    </div>
+    <p class="logo-tagline">Todos tenemos un precio.</p>
+  </div>
+
+  <div class="money-strip">💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵💵</div>
+
+  <div class="player-setup">
+    <h3>¿Cuántos juegan?</h3>
+    <div class="players-row">
+      <div class="player-count" id="playerCountDisplay">4</div>
+      <div class="count-btns">
+        <button class="count-btn" id="btnPlus">+</button>
+        <button class="count-btn" id="btnMinus">−</button>
+      </div>
+      <div class="player-tags" id="playerTags"></div>
+    </div>
+  </div>
+
+  <button class="btn-play" id="btnPlay">💸 JUGAR</button>
+</div>
+
+<!-- ══ CATEGORIES ══ -->
+<div class="screen" id="categories">
+  <div class="screen-header">
+    <button class="btn-back" id="btnBackCat">←</button>
+    <div>
+      <div class="screen-title">¿Por qué categoría arrancamos?</div>
+      <div class="screen-subtitle">La pregunta sale al azar · respondé cuánta guita necesitás</div>
+    </div>
+  </div>
+  <div class="cat-cards" id="catCards"></div>
+</div>
+
+<!-- ══ QUESTION ══ -->
+<div class="screen" id="question-screen">
+  <div class="q-topbar">
+    <button class="btn-back-sm" id="btnBackQ">←</button>
+    <span class="q-cat-badge" id="qCatBadge"></span>
+    <span class="q-counter" id="qCounter">1 / 20</span>
+  </div>
+
+  <div class="q-progress-bar">
+    <div class="q-progress-fill" id="qProgressFill"></div>
+  </div>
+
+  <div class="question-card" id="questionCard">
+    <p class="q-text" id="qText"></p>
+    <div>
+      <p class="q-prompt">¿Por cuánta guita lo harías?</p>
+      <div class="answers-list" id="answersList"></div>
+    </div>
+  </div>
+
+  <button class="btn-next" id="btnNext">SIGUIENTE →</button>
+  <button class="btn-skip" id="btnSkip">SALTAR ESTA</button>
+  <p class="swipe-hint">CADA UNO DICE SU MONTO EN VOZ ALTA 💸</p>
+</div>
+
+<!-- ══ END SCREEN ══ -->
+<div class="screen" id="end-screen">
+  <div class="end-inner">
+    <div class="end-logo">
+      <p class="logo-eyebrow">FIN DE LA RONDA</p>
+      <div class="logo-title">
+        <span class="por">TODOS</span><br>
+        <span class="cuanta">TENEMOS</span><br>
+        <span class="guita">UN PRECIO</span>
+      </div>
+    </div>
+
+    <div class="end-results" id="endResults"></div>
+
+    <div class="end-actions">
+      <button class="btn-play" id="btnPlayAgain">💸 OTRA RONDA</button>
+      <button class="btn-skip" id="btnChangeCat">CAMBIAR CATEGORÍA</button>
+    </div>
+  </div>
+</div>
+
+<style>
+  #end-screen {
+    align-items: center;
+    justify-content: center;
+    padding: 36px 24px;
+    background:
+      radial-gradient(ellipse at 30% 10%, #ffcc0018 0%, transparent 55%),
+      radial-gradient(ellipse at 80% 90%, #7b5cfa18 0%, transparent 55%);
+  }
+
+  .end-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+    width: 100%;
+    align-items: center;
+    animation: popIn .6s cubic-bezier(.34,1.56,.64,1) both;
+  }
+
+  .end-logo { text-align: center; }
+
+  .end-results {
+    width: 100%;
+    background: var(--card2);
+    border-radius: 22px;
+    padding: 20px;
+    border: 1px solid #ffffff08;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .result-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 0;
+    border-bottom: 1px solid #ffffff06;
+    animation: slideUp .35s both;
+  }
+  .result-row:last-child { border-bottom: none; }
+
+  .result-avatar {
+    width: 38px; height: 38px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px;
+    flex-shrink: 0;
+  }
+
+  .result-name {
+    font-weight: 800;
+    font-size: 14px;
+    flex: 1;
+  }
+
+  .result-answered {
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 22px;
+    letter-spacing: 1px;
+  }
+
+  .result-label {
+    font-size: 10px;
+    color: var(--muted);
+    font-weight: 700;
+    letter-spacing: 1px;
+    text-align: right;
+  }
+
+  .result-info { text-align: right; }
+
+  .end-actions {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+</style>
+
+<script>
+const CATEGORIES = [
+  {
+    name: "Castigos Físicos",
+    icon: "💪",
+    desc: "Dolor, asco y valentía",
+    hex: "#ff3c5f",
+    questions: [
+      "¿Comerte un cubo de hielo de 5kg sin parar hasta que se derrita en tus manos?",
+      "¿Depilarte las cejas completas?",
+      "¿Bañarte con agua helada en invierno durante 10 minutos?",
+      "¿Comer una cucharada entera de ají picante sin nada para tomar?",
+      "¿Dejar que alguien te tire 10 huevos encima en la vía pública?",
+      "¿Hacer 500 sentadillas seguidas sin parar?",
+      "¿Afeitarte la cabeza al cero?",
+      "¿Comer algo que encontraste en el piso de la calle?",
+      "¿Quedarte parado en el sol de diciembre sin protector durante 2 horas?",
+      "¿Dejar que alguien te escriba en la cara con marcador permanente y salir así a la calle?",
+      "¿Meterte al mar en julio?",
+      "¿Caminar descalzo 10 cuadras por la ciudad?",
+      "¿Dejarte poner 10 pins de ropa en la cara al mismo tiempo?",
+      "¿Comer un plato de comida podrida?",
+      "¿Depilarte una pierna entera con cera vos mismo?",
+      "¿Hacer una hora de ejercicio hasta el límite de tus fuerzas?",
+      "¿Dejar que alguien te saque una ceja con hilo?",
+      "¿Aguantar 2 minutos con la mano en agua con hielo?",
+      "¿Comer algo que vomitaron antes?",
+      "¿Pasar 24hs sin dormir haciendo actividad física cada hora?",
+    ]
+  },
+  {
+    name: "Ético-Morales",
+    icon: "⚖️",
+    desc: "¿Dónde está tu límite?",
+    hex: "#7b5cfa",
+    questions: [
+      "¿Delatar a tu mejor amigo por algo ilegal si te aseguran que nadie lo sabría?",
+      "¿Mentirle a alguien que querés mucho para proteger a otra persona?",
+      "¿Robar en una multinacional que sabe que nunca lo va a notar?",
+      "¿Leer el celular de tu pareja mientras duerme?",
+      "¿Contar un secreto de un amigo que te lo contó en confianza?",
+      "¿Hacerte el que no vio a alguien que necesita ayuda para no llegar tarde a algo importante?",
+      "¿Culpar a alguien más de algo que hiciste vos?",
+      "¿Reportar a un vecino por algo menor para que te devuelvan un favor?",
+      "¿Usar información privada de alguien para conseguir un trabajo?",
+      "¿Salir con la ex o ex de tu mejor amigo sabiendo que le duele?",
+      "¿Mentirle al médico para conseguir una baja por algo que no tenés?",
+      "¿Votar a alguien que no te gusta por plata?",
+      "¿Dejar de hablarle a alguien a cambio de dinero?",
+      "¿Fingir una emergencia para no cumplir un compromiso?",
+      "¿No devolver plata que te prestaron si sabés que no te la van a reclamar?",
+      "¿Dar falso testimonio en una situación que no te afecta directamente?",
+      "¿Rechazar a alguien públicamente para quedar bien con el grupo?",
+      "¿Venderle los datos personales de alguien a una empresa?",
+      "¿Revelar la orientación sexual de alguien sin que te lo hayan pedido?",
+      "¿Abandonar a una mascota si te molesta en un momento difícil?",
+    ]
+  },
+  {
+    name: "Desafíos Sexuales",
+    icon: "🔥",
+    desc: "Para mayores de 18 🔞",
+    hex: "#ff6eb4",
+    questions: [
+      "¿Mandar una foto íntima tuya a un desconocido al azar?",
+      "¿Tener una conversación explícita por teléfono en un lugar público?",
+      "¿Hacer un lap dance a alguien del grupo que elija el resto?",
+      "¿Pasar 30 días sin ningún tipo de actividad sexual ni autoplacer?",
+      "¿Contarle en detalle tu fantasía más rara a todo el grupo?",
+      "¿Ir a un sex shop y comprar algo elegido por otra persona?",
+      "¿Salir a la calle sin ropa interior por un día?",
+      "¿Tener intimidad con las luces encendidas si siempre las apagás?",
+      "¿Describir públicamente cuál fue tu peor experiencia íntima?",
+      "¿Besar a alguien del grupo elegido por los demás?",
+      "¿Dejar que el grupo elija tu próximo match en Tinder?",
+      "¿Ir a una playa nudista?",
+      "¿Enviarle un mensaje coqueto al último contacto de tu teléfono?",
+      "¿Tener intimidad en un lugar en el que podrían verlos?",
+      "¿Contarle a tus padres algo de tu vida íntima?",
+      "¿Hacer un striptease frente al grupo?",
+      "¿Usar un juguete íntimo elegido por alguien del grupo?",
+      "¿Pasar 6 meses de celibato total?",
+      "¿Mandar un audio picante al número equivocado a propósito?",
+      "¿Contarle a un desconocido algo muy íntimo tuyo a cambio de escuchar el de él?",
+    ]
+  },
+  {
+    name: "Prohibiciones",
+    icon: "🚫",
+    desc: "Sin lo que más usás",
+    hex: "#ffcc00",
+    questions: [
+      "¿Vivir sin celular durante 30 días?",
+      "¿No usar redes sociales durante 6 meses?",
+      "¿Dejar de tomar café o mate por un año entero?",
+      "¿No escuchar música por 3 meses?",
+      "¿No ver series ni películas por 6 meses?",
+      "¿Dejar el alcohol por 1 año completo?",
+      "¿No salir de noche por 6 meses?",
+      "¿Dejar de comer lo que más te gusta por un año?",
+      "¿No usar transporte y ir a pie o bici a todos lados por 3 meses?",
+      "¿Dejar de hablar con tu mejor amigo por 6 meses?",
+      "¿Vivir sin Netflix, Spotify ni ningún streaming por un año?",
+      "¿No comprar ropa nueva por 2 años?",
+      "¿No comer afuera ni pedir delivery por 6 meses?",
+      "¿No fumar, si fumás, por 1 año? ¿No tomar, si tomás?",
+      "¿No usar transporte privado y solo colectivo o subte por 1 año?",
+      "¿No ver noticias ni redes por 1 año completo?",
+      "¿No poder dormir más de 6 horas por noche durante 3 meses?",
+      "¿No poder decir malas palabras por 3 meses?",
+      "¿No poder usar audífonos/auriculares por 6 meses?",
+      "¿No poder salir del país por 3 años?",
+    ]
+  },
+  {
+    name: "Ridículas en Público",
+    icon: "🤡",
+    desc: "El mundo mirando",
+    hex: "#00e5a0",
+    questions: [
+      "¿Cantar a cappella en el subte a todo pulmón durante 2 paradas?",
+      "¿Ponerte un disfraz de banana y caminar por Palermo/el centro de tu ciudad por 1 hora?",
+      "¿Pedirle el número a 5 desconocidos seguidos en la calle?",
+      "¿Hacer una coreografía de 1 minuto en el medio de un shopping?",
+      "¿Gritar 'los quiero a todos' en una parada de colectivo llena?",
+      "¿Entrar a una tienda de ropa cara y probarte 10 cosas sin comprar nada y hablar con todos?",
+      "¿Hacer como que te desmayás en el subte y quedarte tirado hasta que alguien te ayude?",
+      "¿Ir a un parque y empezar a hablar con un árbol en voz alta por 5 minutos?",
+      "¿Pedirle a un policía que te saque una foto turística?",
+      "¿Hacer cola en un banco y cuando llegás al cajero cantar feliz cumpleaños?",
+      "¿Entrar corriendo a un McDonald's y pedir un Big Mac cantando?",
+      "¿Ponerte a hacer yoga en la vereda más transitada que encuentres?",
+      "¿Ir a un bar y preguntar si tienen vino de cajita con toda la seriedad del mundo?",
+      "¿Llamar por teléfono a alguien que no conocés y contarle un chiste?",
+      "¿Hacer como que estás en una videollamada importante en el colectivo hablando muy fuerte?",
+      "¿Pararte en una esquina a aplaudir a los autos que pasan?",
+      "¿Ir a un supermercado y preguntar al repositor si el agua tiene gluten?",
+      "¿Hacer malabarismo con frutas en una verdulería y pedirle al dueño que te aplauda?",
+      "¿Sentarte en la vereda a comer un asado completo con mantel y todo?",
+      "¿Disfrazarte de superhéroe y 'salvar' a la gente de peligros cotidianos por 2 horas?",
+    ]
+  }
+];
+
+const PLAYER_COLORS = ['#ff3c5f','#7b5cfa','#ff6eb4','#ffcc00','#00e5a0','#00b4ff','#ff7b2e','#a8e063'];
+const PLAYER_EMOJIS = ['🦊','🐧','🦋','🐸','🦄','🐙','🦁','🐨'];
+
+// ── Load from admin panel if available ──
+(function() {
+  try {
+    const savedCats = localStorage.getItem('pcg_categories');
+    const savedSets = localStorage.getItem('pcg_settings');
+    if (savedCats) {
+      const parsed = JSON.parse(savedCats);
+      // Merge: keep meta from default, replace questions
+      parsed.forEach((c, i) => { if (CATEGORIES[i]) CATEGORIES[i].questions = c.questions; });
+    }
+    if (savedSets) {
+      const s = JSON.parse(savedSets);
+      window._PCG_SETTINGS = s;
+    }
+  } catch(e) {}
+})();
+
+const QUESTIONS_PER_ROUND = (window._PCG_SETTINGS && window._PCG_SETTINGS.questionsPerRound) || 10;
+
+let players = (window._PCG_SETTINGS && window._PCG_SETTINGS.defaultPlayers) || 4;
+let currentCatIdx = 0;
+let usedQuestions = {};
+let roundQuestionCount = 0; // questions in current round
+
+function showScreen(id) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+  window.scrollTo(0, 0);
+}
+
+function updatePlayerTags() {
+  document.getElementById('playerCountDisplay').textContent = players;
+  const tags = document.getElementById('playerTags');
+  tags.innerHTML = Array.from({length: players}, (_, i) =>
+    `<div class="player-tag" style="border-color:${PLAYER_COLORS[i]}55;color:${PLAYER_COLORS[i]};background:${PLAYER_COLORS[i]}15;">
+      ${PLAYER_EMOJIS[i]}
+    </div>`
+  ).join('');
+}
+
+document.getElementById('btnPlus').addEventListener('click', () => {
+  if (players < 8) { players++; updatePlayerTags(); }
+});
+document.getElementById('btnMinus').addEventListener('click', () => {
+  if (players > 2) { players--; updatePlayerTags(); }
+});
+document.getElementById('btnPlay').addEventListener('click', () => { showScreen('categories'); buildCatCards(); });
+document.getElementById('btnBackCat').addEventListener('click', () => showScreen('home'));
+document.getElementById('btnBackQ').addEventListener('click', () => { showScreen('categories'); buildCatCards(); });
+
+function buildCatCards() {
+  document.getElementById('catCards').innerHTML = CATEGORIES.map((c, i) => `
+    <div class="cat-card" data-cat="${i}" onclick="startCategory(${i})">
+      <div class="cat-icon-wrap">${c.icon}</div>
+      <div class="cat-info">
+        <div class="cat-card-name">${c.name}</div>
+        <div class="cat-card-desc">${c.desc}</div>
+      </div>
+      <span class="cat-arrow">→</span>
+    </div>
+  `).join('');
+}
+
+function startCategory(catIdx) {
+  currentCatIdx = catIdx;
+  if (!usedQuestions[catIdx]) usedQuestions[catIdx] = [];
+  roundQuestionCount = 0;
+  showNextQuestion();
+}
+
+function getRandomQuestion(catIdx) {
+  const used = usedQuestions[catIdx] || [];
+  const all = CATEGORIES[catIdx].questions;
+  const available = all.map((_,i)=>i).filter(i=>!used.includes(i));
+  if (!available.length) { usedQuestions[catIdx] = []; return getRandomQuestion(catIdx); }
+  const idx = available[Math.floor(Math.random() * available.length)];
+  usedQuestions[catIdx].push(idx);
+  return { text: all[idx], number: usedQuestions[catIdx].length };
+}
+
+function showNextQuestion() {
+  // Check if round is over
+  if (roundQuestionCount >= QUESTIONS_PER_ROUND) {
+    showEndScreen();
+    return;
+  }
+
+  const cat = CATEGORIES[currentCatIdx];
+  const q = getRandomQuestion(currentCatIdx);
+  roundQuestionCount++;
+  showScreen('question-screen');
+
+  document.getElementById('qCounter').textContent = `${roundQuestionCount} / ${QUESTIONS_PER_ROUND}`;
+
+  const badge = document.getElementById('qCatBadge');
+  badge.textContent = `${cat.icon} ${cat.name.toUpperCase()}`;
+  badge.style.background = cat.hex + '22';
+  badge.style.color = cat.hex;
+
+  const fill = document.getElementById('qProgressFill');
+  fill.style.background = cat.hex;
+  fill.style.width = (roundQuestionCount / QUESTIONS_PER_ROUND * 100) + '%';
+
+  document.getElementById('qText').textContent = q.text;
+
+  const btnNext = document.getElementById('btnNext');
+  const isLast = roundQuestionCount === QUESTIONS_PER_ROUND;
+  btnNext.textContent = isLast ? 'VER RESULTADOS 🏁' : 'SIGUIENTE →';
+  btnNext.style.background = isLast ? '#ffcc00' : cat.hex;
+  btnNext.style.color = isLast ? '#0a0a0f' : '#0a0a0f';
+  btnNext.style.boxShadow = `0 8px 32px ${isLast ? '#ffcc0044' : cat.hex + '44'}`;
+
+  // Answers
+  document.getElementById('answersList').innerHTML = Array.from({length: players}, (_, i) => `
+    <div class="answer-row" style="animation-delay:${i * 0.07}s">
+      <div class="answer-avatar" style="background:${PLAYER_COLORS[i]}20;color:${PLAYER_COLORS[i]}">${PLAYER_EMOJIS[i]}</div>
+      <textarea class="answer-bubble" rows="1" placeholder="Monto de J${i+1}..."
+        oninput="this.style.height='auto';this.style.height=this.scrollHeight+'px'"></textarea>
+    </div>
+  `).join('');
+
+  // Reset card animation
+  const card = document.getElementById('questionCard');
+  card.style.animation = 'none';
+  card.offsetHeight;
+  card.style.animation = 'cardIn .4s cubic-bezier(.34,1.3,.64,1) both';
+}
+
+function showEndScreen() {
+  showScreen('end-screen');
+  const cat = CATEGORIES[currentCatIdx];
+
+  document.getElementById('endResults').innerHTML = Array.from({length: players}, (_, i) => `
+    <div class="result-row" style="animation-delay:${i * 0.08}s">
+      <div class="result-avatar" style="background:${PLAYER_COLORS[i]}20;color:${PLAYER_COLORS[i]}">${PLAYER_EMOJIS[i]}</div>
+      <div class="result-name" style="color:${PLAYER_COLORS[i]}">Jugador ${i+1}</div>
+      <div class="result-info">
+        <div class="result-answered" style="color:${PLAYER_COLORS[i]}">${QUESTIONS_PER_ROUND}</div>
+        <div class="result-label">RESPONDIDAS</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+document.getElementById('btnNext').addEventListener('click', showNextQuestion);
+document.getElementById('btnSkip').addEventListener('click', showNextQuestion);
+
+document.getElementById('btnPlayAgain').addEventListener('click', () => {
+  startCategory(currentCatIdx);
+});
+document.getElementById('btnChangeCat').addEventListener('click', () => {
+  showScreen('categories');
+  buildCatCards();
+});
+
+updatePlayerTags();
+</script>
+</body>
+</html>
+"></iframe>
